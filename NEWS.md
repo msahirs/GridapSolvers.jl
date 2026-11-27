@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- Added `RestrictedAdditiveSchwarzSolver`, a restricted additive Schwarz preconditioner for `PSparseMatrix`. The subdomains are given by the user and can be extended by any number of overlap layers, including rows owned by other processors. Any local solver can be used, and `numerical_setup!` updates the subdomain matrices in-place.
+- Added inexact Newton to `NewtonSolver` through the new `forcing` keyword, together with the `EisenstatWalker` forcing term. Added `get_solver_tolerances` for `CGSolver`, `GMRESSolver`, `FGMRESSolver` and `MINRESSolver`.
+- Added the `reuse_preconditioner` keyword to `NewtonSolver`, to set up the linear solver once per nonlinear solve.
+- Added `numerical_setup!` for `GMGLinearSolverFromMatrices`, for level matrices that have been updated in-place.
+- Added the `zero_initial_guess` keyword to `GMRESSolver`, `FGMRESSolver`, `CGSolver` and `MINRESSolver`. If set, the solver starts from zero and skips the first matrix-vector product, just handy for KSP smoothers.
+
+### Changed
+
+- `GMRESSolver` and `FGMRESSolver` no longer compute the residual after their last iteration.
+
+### Fixed
+
+- Added the missing `numerical_setup!` for the IterativeSolvers.jl wrappers, which Gridap's ODE solvers call at every stage. Closes #60.
+
 ## [0.7.1] - 2026-04-23
 
 ### Changed
