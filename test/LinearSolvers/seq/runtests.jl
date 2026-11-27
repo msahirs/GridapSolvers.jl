@@ -7,6 +7,7 @@ using Test
   include("SmoothersTests.jl")
   include("GMGTests.jl")
   include("RichardsonLinearTests.jl")
+  include("SchwarzSolversTests.jl")
   include("PardisoExtTests.jl")
 
 end

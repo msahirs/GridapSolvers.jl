@@ -25,6 +25,7 @@ export GMGLinearSolver
 export BlockDiagonalSmoother
 export SchurComplementSolver
 export SchwarzLinearSolver
+export RestrictedAdditiveSchwarzSolver
 export RichardsonLinearSolver
 
 export CallbackSolver
