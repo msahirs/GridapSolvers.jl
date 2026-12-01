@@ -3,6 +3,15 @@
 # - Implement the multiplicative case
 # - Add support for weights/averaging when aggregating the additive case?
 
+"""
+    SchwarzLinearSolver(local_solver; type=:additive)
+
+  Schwarz preconditioner with one subdomain per part, for a `PSparseMatrix` with sub-assembled
+  local matrices. Each local matrix is solved with `local_solver` (one for all parts, or one per
+  part), and the local solutions are summed on the shared rows.
+
+  For assembled matrices, use [`AdditiveSchwarzSolver`](@ref).
+"""
 struct SchwarzLinearSolver{T,S,A} <: Algebra.LinearSolver
   local_solvers::A
   function SchwarzLinearSolver(
@@ -49,118 +58,161 @@ function Algebra.solve!(x::PVector,ns::SchwarzNumericalSetup{:additive},b::PVect
 end
 
 
-# Restricted additive Schwarz with overlapping subdomains
+# Additive Schwarz with overlapping subdomains
 
 """
-    RestrictedAdditiveSchwarzSolver(subdomains; overlap=1, local_solver=LUSolver())
+    AdditiveSchwarzSolver(subdomains; overlap=1, type=:restrict, local_solver=LUSolver())
 
-Restricted additive Schwarz preconditioner for a `PSparseMatrix`
+  Additive Schwarz preconditioner for `PSparseMatrix`.
 
-For each part, `subdomains` is a list of subdomains, each given as global ids of some of the
-rows owned by that part. Together they must cover every owned row exactly once. Each subdomain is
-grown by `overlap` layers of the matrix graph, which could include rows owned by other parts, and
-its local problem is solved with `local_solver`. Only owned rows per local solution are
-kept, so the only communication when applying the preconditioner is fetching the right-hand side
-of the overlap rows.
+  `subdomains` holds, for each part, a list of subdomains given as global ids of owned rows. They
+  must cover each owned row exactly once. Each subdomain is extended by `overlap` layers of the
+  matrix graph, including rows owned by other parts, and solved with `local_solver`.
 
-The local matrices of `A` must be `SparseMatrixCSC`, and `local_solver` is given the subdomain
-matrices as `SparseMatrixCSC`.
+  `type` selects how the local solutions are combined:
+
+   - `:restrict`: restricted additive Schwarz. Each local solution is kept only on the rows of its
+     subdomain without the overlap. Not symmetric for `overlap > 0`.
+   - `:basic`: all rows of each local solution are added. Symmetric for symmetric matrices and
+     local solvers, so it can be used with `CGSolver`.
+
+  With `overlap=0`, both types are block Jacobi.
+
+  The local matrices of `A` must be `SparseMatrixCSC`. The subdomain matrices are passed to
+  `local_solver` as `SparseMatrixCSC{Float64,Int32}`.
 """
-struct RestrictedAdditiveSchwarzSolver{A,B} <: Algebra.LinearSolver
+struct AdditiveSchwarzSolver{T,A,B} <: Algebra.LinearSolver
   subdomains   :: A
   overlap      :: Int
   local_solver :: B
-  function RestrictedAdditiveSchwarzSolver(subdomains;overlap::Integer=1,local_solver=LUSolver())
+  function AdditiveSchwarzSolver(subdomains;overlap::Integer=1,type::Symbol=:restrict,local_solver=LUSolver())
     @check overlap >= 0 "The overlap must be non-negative"
+    @check type in (:restrict,:basic) "The type must be :restrict or :basic"
     A, B = typeof(subdomains), typeof(local_solver)
-    new{A,B}(subdomains,overlap,local_solver)
+    new{type,A,B}(subdomains,overlap,local_solver)
   end
 end
 
-# Precomputed index maps for the subdomains of one part.
-#  - `rhs[s]`: where each row of subdomain `s` reads its RHS from. A positive index is
-#    an owned entry of `b`, a negative one is an entry of the buffer received from other parts.
-#  - `own[s]`: the owned entries of `x` written by subdomain `s`.
-#  - `colptr`, `rowval`: the CSC pattern of each subdomain matrix.
-#  - `source[s]`: where each stored value of the subdomain matrix comes from, with same sign
-#    convention (local matrix values, or received values).
-#  - `served_*`: what this part sends to the parts that requested its rows.
-#  - `received_*`: pointers into the receive buffers, one block per sending part.
-struct RASPattern
-  rhs             :: Vector{Vector{Int}}
-  own             :: Vector{Vector{Int32}}
-  colptr          :: Vector{Vector{Int}}
-  rowval          :: Vector{Vector{Int}}
-  source          :: Vector{Vector{Int}}
-  served_values   :: JaggedArray{Int,Int32}
-  served_rows     :: JaggedArray{Int32,Int32}
-  received_values :: Vector{Int32}
-  received_rows   :: Vector{Int32}
+# Index maps of the subdomains of one part. Positive ids are local (owned entries of `b`, nonzeros
+# of the local matrix), negative ids are positions in the data received from other parts.
+struct SchwarzPattern
+  row_ids                :: Vector{Vector{Int32}}     # rhs entry of each subdomain row
+  nonoverlapping_lengths :: Vector{Int}               # rows without the overlap, the first of `row_ids[s]`
+  colptr                 :: Vector{Vector{Int32}}     # CSC pattern of each subdomain matrix
+  rowval                 :: Vector{Vector{Int32}}
+  value_ids              :: Vector{Vector{Int32}}     # value of each subdomain nonzero
+  interior               :: UnitRange{Int}            # subdomains with owned rows only
+  boundary               :: UnitRange{Int}            # subdomains with received rows
+  snd_value_ids          :: JaggedArray{Int32,Int32}  # nonzeros sent to each requesting part
+  snd_row_ids            :: JaggedArray{Int32,Int32}  # owned rows sent to each requesting part
+  rcv_value_ptrs         :: Vector{Int32}
+  rcv_row_ptrs           :: Vector{Int32}
 end
 
-struct RASSymbolicSetup{A,B,C,D} <: Algebra.SymbolicSetup
+struct AdditiveSchwarzSymbolicSetup{A,B,C,D} <: Algebra.SymbolicSetup
   solver   :: A
   patterns :: B
-  graph    :: C
-  rows     :: D
+  graph    :: C  # owners -> requesting parts
+  ranges   :: D
 end
 
-# Row-wise access to a CSC matrix: its transpose, storing the position of each value in the original.
-function _ras_rows(a::SparseMatrixCSC)
-  sparse(transpose(SparseMatrixCSC(size(a)...,a.colptr,a.rowval,collect(1:nnz(a)))))
+# Transpose of `a`, with the position of each entry in `nonzeros(a)` as values (row-wise access)
+function _schwarz_transpose(a::SparseMatrixCSC)
+  sparse(transpose(SparseMatrixCSC(size(a)...,a.colptr,a.rowval,collect(Int32(1):Int32(nnz(a))))))
 end
 
-# Requests the rows `requested` (global ids owned by other parts) from their owners. For each row,
-# owner answers with its column ids and the owners of those columns, and remembers which stored
-# values and which entry of the vector it will have to send later. Returns the graph from owners to
-# requesters, the requests grouped by owner, the answers and what each owner has to send.
-function _ras_fetch(T,row_partition,col_partition,requested,owners)
-  snd_ids, snd_rows = map(requested,owners) do requested, owners
+# Local indices of the rows reached by the subdomains of one part: the columns of the local
+# matrix, then the rows beyond the ghost layer (only for `overlap > 1`).
+struct SchwarzLocalIndices{A}
+  local_to_global        :: Vector{Int}
+  local_to_owner         :: Vector{Int32}
+  local_to_row           :: Vector{Int32}    # local row if owned, else 0
+  column_global_to_local :: A
+  extra_global_to_local  :: Dict{Int,Int32}  # rows beyond the ghost layer
+end
+
+function SchwarzLocalIndices(rows,cols)
+  own, lrow = global_to_own(rows), global_to_local(rows)
+  gids = collect(Int,local_to_global(cols))
+  rowids = Int32[iszero(own[g]) ? 0 : lrow[g] for g in gids]
+  SchwarzLocalIndices(gids,collect(Int32,local_to_owner(cols)),rowids,global_to_local(cols),Dict{Int,Int32}())
+end
+
+# Local index of global id `g`, or 0
+function _schwarz_global_to_local(r::SchwarzLocalIndices,g)
+  i = r.column_global_to_local[g]
+  return iszero(i) ? get(r.extra_global_to_local,g,Int32(0)) : Int32(i)
+end
+
+# Local index of global id `g`, added if missing
+function _schwarz_add_global!(r::SchwarzLocalIndices,g,owner)
+  i = _schwarz_global_to_local(r,g)
+  if iszero(i)
+    push!(r.local_to_global,g); push!(r.local_to_owner,owner); push!(r.local_to_row,0)
+    i = r.extra_global_to_local[g] = Int32(length(r.local_to_global))
+  end
+  return i
+end
+
+# Extends `marker` to the new local indices
+function _schwarz_grow_marker!(marker,r::SchwarzLocalIndices)
+  append!(marker,zeros(Int,length(r.local_to_global)-length(marker)))
+end
+
+# Fetches the column ids and column owners of the `requested` rows from the parts that own them.
+# Returns the exchange graph from owners to requesting parts, the requested rows by owner, the
+# replies, and the rows requested from this part by each requesting part.
+function _schwarz_request_rows(At,row_partition,col_partition,requested,reached)
+  snd_ids, snd_rows = map(requested,reached) do requested, reached
     by_owner = Dict{Int32,Vector{Int}}()
-    for g in requested
-      push!(get!(by_owner,owners[g],Int[]),g)
+    for c in requested
+      push!(get!(by_owner,reached.local_to_owner[c],Int[]),reached.local_to_global[c])
     end
     ids = sort!(collect(keys(by_owner)))
     ids, JaggedArray([by_owner[o] for o in ids])
   end |> tuple_of_arrays
   graph = ExchangeGraph(snd_ids)
   rcv_rows = PartitionedArrays.exchange_fetch(snd_rows,graph)
-  answers, served_values, served_rows = map(T,row_partition,col_partition,rcv_rows) do T, rows, cols, asked
-    lrow, gcol, cowner, own = global_to_local(rows), local_to_global(cols), local_to_owner(cols), global_to_own(rows)
-    answers, positions, entries = Vector{Int}[], Vector{Int}[], Vector{Int32}[]
-    for gids in asked
-      answer, position = Int[], Int[]
+  replies = map(At,row_partition,col_partition,rcv_rows) do At, rows, cols, rows_to_send
+    lrow, gcol, cowner = global_to_local(rows), local_to_global(cols), local_to_owner(cols)
+    function reply(gids)
+      r = Int[]
       for g in gids
-        ks = nzrange(T,lrow[g])
-        push!(answer,length(ks))
-        append!(answer,(gcol[T.rowval[k]] for k in ks))
-        append!(answer,(cowner[T.rowval[k]] for k in ks))
-        append!(position,(T.nzval[k] for k in ks))
+        ks = nzrange(At,lrow[g])
+        push!(r,length(ks))
+        append!(r,(gcol[At.rowval[k]] for k in ks))
+        append!(r,(cowner[At.rowval[k]] for k in ks))
       end
-      push!(answers,answer); push!(positions,position); push!(entries,[own[g] for g in gids])
+      return r
     end
-    JaggedArray(answers), JaggedArray(positions), JaggedArray(entries)
-  end |> tuple_of_arrays
+    JaggedArray(Vector{Int}[reply(gids) for gids in rows_to_send])
+  end
   graph = reverse(graph)
-  rcv_answers = PartitionedArrays.exchange_fetch(answers,graph)
-  return graph, snd_rows, rcv_answers, served_values, served_rows
+  rcv_replies = PartitionedArrays.exchange_fetch(replies,graph)
+  return graph, snd_rows, rcv_replies, rcv_rows
 end
 
-# Calls `f(row, columns, column_owners)` for every row in the answers of `_ras_fetch`.
-function _ras_foreach_answer(f,rows,answers)
-  for (gids, answer) in zip(rows,answers)
-    p = 0
-    for g in gids
-      n = answer[p+1]
-      f(g,view(answer,p+2:p+1+n),view(answer,p+2+n:p+1+2n))
-      p += 1 + 2n
-    end
+# The nonzeros of the local matrix and the owned ids of the rows requested by each requesting part
+function _schwarz_send_ids(At,rows,rows_to_send)
+  lrow, own = global_to_local(rows), global_to_own(rows)
+  value_ids = JaggedArray(Vector{Int32}[Int32[At.nzval[k] for g in gids for k in nzrange(At,lrow[g])] for gids in rows_to_send])
+  row_ids = JaggedArray(Vector{Int32}[Int32[own[g] for g in gids] for gids in rows_to_send])
+  return value_ids, row_ids
+end
+
+# Calls `f(row, columns, column_owners)` for each row of `gids`, from the `reply` of their owner
+function _schwarz_foreach_reply(f,gids,reply)
+  p = 0
+  for g in gids
+    n = reply[p+1]
+    f(g,view(reply,p+2:p+1+n),view(reply,p+2+n:p+1+2n))
+    p += 1 + 2n
   end
 end
 
-function Algebra.symbolic_setup(s::RestrictedAdditiveSchwarzSolver,A::PSparseMatrix)
+function Algebra.symbolic_setup(s::AdditiveSchwarzSolver,A::PSparseMatrix)
   row_partition, col_partition = partition(axes(A,1)), partition(axes(A,2))
-  T = map(_ras_rows,partition(A))
+  At = map(_schwarz_transpose,partition(A))
   map(row_partition,s.subdomains) do rows, subdomains
     own, covered = global_to_own(rows), zeros(Int,own_length(rows))
     for sub in subdomains, g in sub
@@ -170,182 +222,253 @@ function Algebra.symbolic_setup(s::RestrictedAdditiveSchwarzSolver,A::PSparseMat
     @check all(isone,covered) "The subdomains must cover each owned row exactly once"
   end
 
-  # Grow each subdomain one layer at a time. `members` maps the global ids of a subdomain to their
-  # local numbering (owned rows first) and `fronts` holds the rows added in the last layer. The
-  # columns of rows owned by other parts have to be requested, and so do the owners of those
-  # columns, since rows beyond the ghost layer are not in the local indices.
-  members = map(subdomains -> [Dict{Int,Int}(g => k for (k,g) in enumerate(sub)) for sub in subdomains], s.subdomains)
-  fronts  = map(subdomains -> [collect(Int,sub) for sub in subdomains], s.subdomains)
-  owners  = map(col_partition) do cols
-    Dict{Int,Int32}(g => o for (g,o) in zip(local_to_global(cols),local_to_owner(cols)))
+  # Extend the subdomains layer by layer (breadth-first search on the matrix graph). The columns
+  # of rows owned by other parts are requested from their owners.
+  reached   = map(SchwarzLocalIndices,row_partition,col_partition)
+  members   = map(s.subdomains,reached) do subdomains, r  # rows of each subdomain, overlap last
+    [Int32[r.column_global_to_local[g] for g in sub] for sub in subdomains]
   end
-  columns = map(_ -> Dict{Int,Vector{Int}}(), row_partition)
+  frontiers = map(m -> map(copy,m),members)                       # rows added in the last layer
+  markers   = map(r -> zeros(Int,length(r.local_to_global)),reached)
+  columns   = map(_ -> Dict{Int32,Vector{Int32}}(),row_partition)  # columns of the requested rows
   for layer in 1:s.overlap
     if layer > 1
-      requested = map(fronts,columns,row_partition) do fronts, columns, rows
-        own = global_to_own(rows)
-        unique!(sort!([g for front in fronts for g in front if iszero(own[g]) && !haskey(columns,g)]))
+      requested = map(frontiers,columns,reached) do frontiers, columns, r
+        unique!(sort!([i for frontier in frontiers for i in frontier if iszero(r.local_to_row[i]) && !haskey(columns,i)]))
       end
-      _, asked, answers, _, _ = _ras_fetch(T,row_partition,col_partition,requested,owners)
-      map(asked,answers,columns,owners) do asked, answers, columns, owners
-        _ras_foreach_answer(asked,answers) do g, cs, os
-          columns[g] = collect(cs)
-          foreach((c,o) -> (owners[c] = o),cs,os)
+      _, requested_rows, replies, _ = _schwarz_request_rows(At,row_partition,col_partition,requested,reached)
+      map(requested_rows,replies,columns,reached) do requested_rows, replies, columns, r
+        for (gids, reply) in zip(requested_rows,replies)
+          _schwarz_foreach_reply(gids,reply) do g, gcols, owners
+            columns[_schwarz_global_to_local(r,g)] = Int32[_schwarz_add_global!(r,c,o) for (c,o) in zip(gcols,owners)]
+          end
         end
       end
     end
-    fronts = map(T,row_partition,col_partition,members,fronts,columns) do T, rows, cols, members, fronts, columns
-      lrow, gcol, own = global_to_local(rows), local_to_global(cols), global_to_own(rows)
-      map(members,fronts) do member, front
-        next = Int[]
-        reach(c) = haskey(member,c) || (member[c] = length(member) + 1; push!(next,c))
-        for g in front
-          if iszero(own[g])
-            foreach(reach,columns[g])
+    map(At,members,frontiers,columns,reached,markers) do At, members, frontiers, columns, r, marker
+      _schwarz_grow_marker!(marker,r)
+      for (k, (member, frontier)) in enumerate(zip(members,frontiers))
+        mark = (layer-1)*length(members) + k
+        foreach(i -> (marker[i] = mark),member)
+        next = Int32[]
+        visit(i) = marker[i] == mark || (marker[i] = mark; push!(member,i); push!(next,i))
+        for i in frontier
+          if iszero(r.local_to_row[i])
+            foreach(visit,columns[i])
           else
-            foreach(k -> reach(gcol[T.rowval[k]]),nzrange(T,lrow[g]))
+            foreach(p -> visit(At.rowval[p]),nzrange(At,r.local_to_row[i]))
           end
         end
-        next
+        frontiers[k] = next
       end
     end
   end
 
-  # Request all the overlap rows owned by other parts. This also sets up the exchange used for the
-  # matrix values and for the right-hand side.
-  requested = map(members,row_partition) do members, rows
-    own = global_to_own(rows)
-    unique!(sort!([g for member in members for g in keys(member) if iszero(own[g])]))
+  # Request all overlap rows owned by other parts, which sets up the exchange of values and rhs
+  requested = map(members,reached) do members, r
+    unique!(sort!([i for member in members for i in member if iszero(r.local_to_row[i])];by=i->r.local_to_global[i]))
   end
-  graph, asked, answers, served_values, served_rows = _ras_fetch(T,row_partition,col_partition,requested,owners)
-  patterns = map(T,row_partition,col_partition,members,s.subdomains,asked,answers,served_values,served_rows) do T, rows, cols,
-      members, subdomains, asked, answers, served_values, served_rows
-    lrow, gcol, own = global_to_local(rows), local_to_global(cols), global_to_own(rows)
-    remote = Dict{Int,Tuple{Vector{Int},Int,Int}}()   # row => (columns, values before its first, its rhs position)
-    received_values, received_rows = Int32[1], Int32[1]
+  graph, requested_rows, replies, rows_to_send = _schwarz_request_rows(At,row_partition,col_partition,requested,reached)
+  snd_value_ids, snd_row_ids = map(_schwarz_send_ids,At,row_partition,rows_to_send) |> tuple_of_arrays
+  patterns = map(At,row_partition,s.subdomains,members,requested_rows,replies,snd_value_ids,snd_row_ids,reached,markers) do At, rows,
+      subdomains, members, requested_rows, replies, snd_value_ids, snd_row_ids, r, marker
+    local_to_own_row = local_to_own(rows)
+
+    # Received rows: local ids of the columns (0 if none), offset of the values, row position
+    received = Dict{Int32,Tuple{Vector{Int32},Int,Int}}()
+    rcv_value_ptrs, rcv_row_ptrs = Int32[1], Int32[1]
     nvalues, nrows = 0, 0
-    for (gids, answer) in zip(asked,answers)
-      _ras_foreach_answer((gids,),(answer,)) do g, cs, _
+    for (gids, reply) in zip(requested_rows,replies)
+      _schwarz_foreach_reply(gids,reply) do g, gcols, _
         nrows += 1
-        remote[g] = (collect(cs),nvalues,nrows)
-        nvalues += length(cs)
+        received[_schwarz_global_to_local(r,g)] = (Int32[_schwarz_global_to_local(r,c) for c in gcols],nvalues,nrows)
+        nvalues += length(gcols)
       end
-      push!(received_values,nvalues+1); push!(received_rows,nrows+1)
+      push!(rcv_value_ptrs,nvalues+1); push!(rcv_row_ptrs,nrows+1)
     end
-    rhs, owned, colptr, rowval, source = Vector{Int}[], Vector{Int32}[], Vector{Int}[], Vector{Int}[], Vector{Int}[]
-    for (member, sub) in zip(members,subdomains)
-      n = length(member)
-      I, J, V, sources = Int[], Int[], Int[], zeros(Int,n)
-      for (g, i) in member
-        if !iszero(own[g])
-          sources[i] = own[g]
-          for k in nzrange(T,lrow[g])
-            j = get(member,gcol[T.rowval[k]],0)
-            j > 0 && (push!(I,i); push!(J,j); push!(V,T.nzval[k]))
+
+    # Subdomain patterns: built in CSR with the value ids as values, then transposed to CSC
+    _schwarz_grow_marker!(marker,r)
+    subdomain_index = zeros(Int32,length(r.local_to_global))
+    rowptr, colval, nzval = Int32[1], Int32[], Int32[]
+    row_ids, colptr, rowval, value_ids = Vector{Int32}[], Vector{Int32}[], Vector{Int32}[], Vector{Int32}[]
+    for (k, member) in enumerate(members)
+      mark = s.overlap*length(members) + k
+      for (n, i) in enumerate(member)
+        marker[i], subdomain_index[i] = mark, n
+      end
+      resize!(rowptr,1); empty!(colval); empty!(nzval)
+      ids = similar(member)
+      for (n, i) in enumerate(member)
+        if iszero(r.local_to_row[i])
+          cols, before, position = received[i]
+          ids[n] = -position
+          for (p, j) in enumerate(cols)
+            !iszero(j) && marker[j] == mark && (push!(colval,subdomain_index[j]); push!(nzval,-(before+p)))
           end
         else
-          cs, start, position = remote[g]
-          sources[i] = -position
-          for (k, c) in enumerate(cs)
-            j = get(member,c,0)
-            j > 0 && (push!(I,i); push!(J,j); push!(V,-(start+k)))
+          ids[n] = local_to_own_row[r.local_to_row[i]]
+          for p in nzrange(At,r.local_to_row[i])
+            j = At.rowval[p]
+            marker[j] == mark && (push!(colval,subdomain_index[j]); push!(nzval,At.nzval[p]))
           end
         end
+        push!(rowptr,length(colval)+1)
       end
-      M = sparse(I,J,V,n,n)
-      push!(rhs,sources); push!(owned,Int32[own[g] for g in sub])
-      push!(colptr,M.colptr); push!(rowval,M.rowval); push!(source,M.nzval)
+      m = length(member)
+      M = sparse(transpose(SparseMatrixCSC(m,m,rowptr,colval,nzval)))
+      push!(row_ids,ids)
+      push!(colptr,M.colptr); push!(rowval,M.rowval); push!(value_ids,M.nzval)
     end
-    RASPattern(rhs,owned,colptr,rowval,source,served_values,served_rows,received_values,received_rows)
+    isinterior = map(ids -> all(>(0),ids),row_ids)
+    order, ninterior = [findall(isinterior); findall(!,isinterior)], count(isinterior)
+    SchwarzPattern(row_ids[order],map(length,subdomains)[order],colptr[order],rowval[order],value_ids[order],
+      1:ninterior,ninterior+1:length(order),snd_value_ids,snd_row_ids,rcv_value_ptrs,rcv_row_ptrs)
   end
-  return RASSymbolicSetup(s,patterns,graph,(axes(A,1),axes(A,2)))
+  return AdditiveSchwarzSymbolicSetup(s,patterns,graph,(axes(A,1),axes(A,2)))
 end
 
-struct RASNumericalSetup{A,B,C,D,E} <: Algebra.NumericalSetup
+struct AdditiveSchwarzNumericalSetup{A,B,C,D} <: Algebra.NumericalSetup
   symbolic   :: A
-  matrices   :: B
-  setups     :: C
-  snd_values :: D
-  rcv_values :: D
-  snd_rhs    :: D
-  rcv_rhs    :: D
-  rhs        :: E
-  sol        :: E
+  setups     :: B
+  snd_values :: C
+  rcv_values :: C
+  snd_rhs    :: C
+  rcv_rhs    :: C
+  snd_sol    :: C
+  rcv_sol    :: C
+  rhs        :: D
+  sol        :: D
 end
 
-# Fills the subdomain matrices with the values of `A`, receiving those of rows owned by other parts.
-function _ras_values!(matrices,snd,rcv,ss::RASSymbolicSetup,A::PSparseMatrix)
+# Starts sending the values of the rows requested by other parts. Returns the exchange task.
+function _schwarz_exchange_values!(snd,rcv,ss::AdditiveSchwarzSymbolicSetup,A::PSparseMatrix)
   map(snd,partition(A),ss.patterns) do snd, a, p
     stored = nonzeros(a)
-    for (k,i) in enumerate(p.served_values.data)
+    for (k,i) in enumerate(p.snd_value_ids.data)
       snd.data[k] = stored[i]
     end
   end
-  PartitionedArrays.exchange_fetch!(rcv,snd,ss.graph)
-  map(matrices,partition(A),ss.patterns,rcv) do matrices, a, p, rcv
-    stored, remote = nonzeros(a), rcv.data
-    for (m, source) in zip(matrices,p.source)
-      values = nonzeros(m)
-      for (k,i) in enumerate(source)
-        values[k] = (i > 0) ? stored[i] : remote[-i]
-      end
-    end
-  end
-  return matrices
+  return PartitionedArrays.exchange!(rcv,snd,ss.graph)
 end
 
-function Algebra.numerical_setup(ss::RASSymbolicSetup,A::PSparseMatrix)
-  matrices = map(ss.patterns) do p
-    map(eachindex(p.rhs)) do s
-      n = length(p.rhs[s])
-      SparseMatrixCSC(n,n,p.colptr[s],p.rowval[s],zeros(length(p.source[s])))
-    end
-  end
-  snd_values = map(p -> JaggedArray(zeros(length(p.served_values.data)),p.served_values.ptrs),ss.patterns)
-  rcv_values = map(p -> JaggedArray(zeros(p.received_values[end]-1),p.received_values),ss.patterns)
-  snd_rhs = map(p -> JaggedArray(zeros(length(p.served_rows.data)),p.served_rows.ptrs),ss.patterns)
-  rcv_rhs = map(p -> JaggedArray(zeros(p.received_rows[end]-1),p.received_rows),ss.patterns)
-  _ras_values!(matrices,snd_values,rcv_values,ss,A)
+# Matrix of subdomain `s`
+function _schwarz_matrix(p::SchwarzPattern,s,nzval,rcv_values)
+  n = length(p.row_ids[s])
+  values = [(i > 0) ? nzval[i] : rcv_values[-i] for i in p.value_ids[s]]
+  return SparseMatrixCSC(n,n,p.colptr[s],p.rowval[s],values)
+end
+
+function Algebra.numerical_setup(ss::AdditiveSchwarzSymbolicSetup,A::PSparseMatrix)
+  snd_buffers(ids)  = map(p -> JaggedArray(zeros(length(ids(p).data)),ids(p).ptrs),ss.patterns)
+  rcv_buffers(ptrs) = map(p -> JaggedArray(zeros(ptrs(p)[end]-1),ptrs(p)),ss.patterns)
+  snd_values, rcv_values = snd_buffers(p -> p.snd_value_ids), rcv_buffers(p -> p.rcv_value_ptrs)
+  snd_rhs, rcv_rhs = snd_buffers(p -> p.snd_row_ids), rcv_buffers(p -> p.rcv_row_ptrs)
+  snd_sol, rcv_sol = rcv_buffers(p -> p.rcv_row_ptrs), snd_buffers(p -> p.snd_row_ids)  # reversed exchange
+
+  # Set up the interior subdomains while the overlap values are received
+  received = _schwarz_exchange_values!(snd_values,rcv_values,ss,A)
   local_solver = ss.solver.local_solver
-  setups = map(matrices) do matrices
-    [numerical_setup(symbolic_setup(local_solver,m),m) for m in matrices]
+  function local_setup(p,s,a,rcv)
+    m = _schwarz_matrix(p,s,nonzeros(a),rcv.data)
+    numerical_setup(symbolic_setup(local_solver,m),m)
   end
-  rhs = map(p -> [zeros(length(r)) for r in p.rhs],ss.patterns)
-  sol = map(p -> [zeros(length(r)) for r in p.rhs],ss.patterns)
-  return RASNumericalSetup(ss,matrices,setups,snd_values,rcv_values,snd_rhs,rcv_rhs,rhs,sol)
+  setups = map(partition(A),ss.patterns,rcv_values) do a, p, rcv
+    [local_setup(p,s,a,rcv) for s in p.interior]
+  end
+  wait(received)
+  map(setups,partition(A),ss.patterns,rcv_values) do setups, a, p, rcv
+    append!(setups,(local_setup(p,s,a,rcv) for s in p.boundary))
+  end
+  rhs = map(p -> zeros(maximum(length,p.row_ids;init=0)),ss.patterns)
+  sol = map(copy,rhs)
+  return AdditiveSchwarzNumericalSetup(ss,setups,snd_values,rcv_values,snd_rhs,rcv_rhs,snd_sol,rcv_sol,rhs,sol)
 end
 
-function Algebra.numerical_setup!(ns::RASNumericalSetup,A::PSparseMatrix)
-  _ras_values!(ns.matrices,ns.snd_values,ns.rcv_values,ns.symbolic,A)
-  map(ns.matrices,ns.setups) do matrices, setups
-    foreach(numerical_setup!,setups,matrices)
+function Algebra.numerical_setup!(ns::AdditiveSchwarzNumericalSetup,A::PSparseMatrix)
+  ss = ns.symbolic
+  received = _schwarz_exchange_values!(ns.snd_values,ns.rcv_values,ss,A)
+  setup!(subdomains) = map(ns.setups,partition(A),ss.patterns,ns.rcv_values) do setups, a, p, rcv
+    for s in subdomains(p)
+      numerical_setup!(setups[s],_schwarz_matrix(p,s,nonzeros(a),rcv.data))
+    end
   end
+  setup!(p -> p.interior)
+  wait(received)
+  setup!(p -> p.boundary)
   return ns
 end
 
-function Algebra.solve!(x::PVector,ns::RASNumericalSetup,b::PVector)
-  ss = ns.symbolic
-  rows, cols = ss.rows
-  @boundscheck @assert PartitionedArrays.matching_own_indices(axes(b,1),rows)
-  @boundscheck @assert PartitionedArrays.matching_own_indices(axes(x,1),cols)
-  map(ns.snd_rhs,own_values(b),ss.patterns) do snd, bo, p
-    for (k,i) in enumerate(p.served_rows.data)
-      snd.data[k] = bo[i]
+# Prolongation of the local solution `z` of subdomain `s` into the owned values `xo`. `:restrict`
+# keeps the rows without the overlap, `:basic` adds all rows, the ones owned by other parts into
+# `snd_sol`.
+function _schwarz_prolongate!(::AdditiveSchwarzSolver{:restrict},xo,snd_sol,p::SchwarzPattern,s,z)
+  ids = p.row_ids[s]
+  for i in 1:p.nonoverlapping_lengths[s]
+    xo[ids[i]] = z[i]
+  end
+end
+
+function _schwarz_prolongate!(::AdditiveSchwarzSolver{:basic},xo,snd_sol,p::SchwarzPattern,s,z)
+  for (i,k) in enumerate(p.row_ids[s])
+    if k > 0
+      xo[k] += z[i]
+    else
+      snd_sol[-k] += z[i]
     end
   end
-  PartitionedArrays.exchange_fetch!(ns.rcv_rhs,ns.snd_rhs,ss.graph)
-  map(own_values(x),own_values(b),ss.patterns,ns.setups,ns.rhs,ns.sol,ns.rcv_rhs) do xo, bo, p, setups, rhs, sol, rcv
-    remote = rcv.data
-    for s in eachindex(setups)
-      r, z = rhs[s], sol[s]
-      for (i,k) in enumerate(p.rhs[s])
-        r[i] = (k > 0) ? bo[k] : remote[-k]
-      end
-      solve!(z,setups[s],r)
-      for (i,k) in enumerate(p.own[s])
-        xo[k] = z[i]
-      end
+end
+
+# `:basic` adds into `x` and `snd_sol`, so they are zeroed first
+_schwarz_initialize!(::AdditiveSchwarzSolver{:restrict},x,ns) = x
+
+function _schwarz_initialize!(::AdditiveSchwarzSolver{:basic},x,ns::AdditiveSchwarzNumericalSetup)
+  map(xo -> fill!(xo,zero(eltype(xo))),own_values(x))
+  map(snd -> fill!(snd.data,zero(eltype(snd.data))),ns.snd_sol)
+  return x
+end
+
+# `:basic` sends the solution of the overlap rows back to their owners
+_schwarz_add_remote_solutions!(::AdditiveSchwarzSolver{:restrict},x,ns) = x
+
+function _schwarz_add_remote_solutions!(::AdditiveSchwarzSolver{:basic},x,ns::AdditiveSchwarzNumericalSetup)
+  wait(PartitionedArrays.exchange!(ns.rcv_sol,ns.snd_sol,reverse(ns.symbolic.graph)))
+  map(own_values(x),ns.rcv_sol,ns.symbolic.patterns) do xo, rcv, p
+    for (k,i) in enumerate(p.snd_row_ids.data)
+      xo[i] += rcv.data[k]
     end
   end
   return x
+end
+
+function Algebra.solve!(x::PVector,ns::AdditiveSchwarzNumericalSetup,b::PVector)
+  ss = ns.symbolic
+  solver = ss.solver
+  rows, cols = ss.ranges
+  @boundscheck @assert PartitionedArrays.matching_own_indices(axes(b,1),rows)
+  @boundscheck @assert PartitionedArrays.matching_own_indices(axes(x,1),cols)
+
+  # Solve the interior subdomains while the overlap rhs is received
+  map(ns.snd_rhs,own_values(b),ss.patterns) do snd, bo, p
+    for (k,i) in enumerate(p.snd_row_ids.data)
+      snd.data[k] = bo[i]
+    end
+  end
+  received = PartitionedArrays.exchange!(ns.rcv_rhs,ns.snd_rhs,ss.graph)
+  _schwarz_initialize!(solver,x,ns)
+  apply!(subdomains) = map(own_values(x),own_values(b),ss.patterns,ns.setups,ns.rhs,ns.sol,ns.rcv_rhs,ns.snd_sol) do xo, bo, p, setups, rhs, sol, rcv_rhs, snd_sol
+    for s in subdomains(p)
+      n = length(p.row_ids[s])
+      r, z = view(rhs,1:n), view(sol,1:n)
+      for (i,k) in enumerate(p.row_ids[s])
+        r[i] = (k > 0) ? bo[k] : rcv_rhs.data[-k]
+      end
+      solve!(z,setups[s],r)
+      _schwarz_prolongate!(solver,xo,snd_sol.data,p,s,z)
+    end
+  end
+  apply!(p -> p.interior)
+  wait(received)
+  apply!(p -> p.boundary)
+  return _schwarz_add_remote_solutions!(solver,x,ns)
 end
