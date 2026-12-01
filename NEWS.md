@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Added `AdditiveSchwarzSolver`, an additive Schwarz preconditioner for `PSparseMatrix` on user-given subdomains with any overlap. `type=:restrict` (default) gives restricted additive Schwarz, `type=:basic` the symmetric variant for `CGSolver`. Supports any local solver and in-place `numerical_setup!`.
+- Added `AdditiveSchwarzSolver`, an additive Schwarz preconditioner for `PSparseMatrix` on user-given subdomains with any overlap. `type=:restrict` (default) gives restricted additive Schwarz, `type=:basic` the symmetric variant for `CGSolver`. Supports arbritary local solver and in-place `numerical_setup!`.
 - Grid transfer operators of single field spaces now interpolate with precomputed matrices, and restrict residuals (`mode=:residual`) with their transpose instead of a dual projection.
 - Added inexact Newton to `NewtonSolver` through the new `forcing` keyword, together with the `EisenstatWalker` forcing term. Added `get_solver_tolerances` for `CGSolver`, `GMRESSolver`, `FGMRESSolver` and `MINRESSolver`.
 - Added the `reuse_preconditioner` keyword to `NewtonSolver`, to set up the linear solver once per nonlinear solve.
